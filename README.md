@@ -1,136 +1,794 @@
-Hive-Based Retail Sales Data Warehouse with Partitioning & Bucketing
-A retail sales data warehouse on Apache Hive 3.1.3 built from the real UCI Online Retail II dataset (1,067,371 invoice lines, Dec 2009 – Dec 2011). Text staging → ORC star schema → a partitioned and bucketed fact table, with a benchmark against a flat baseline, a data-quality report, 6 window-function analytics queries and a Streamlit dashboard.
+# Hive-Based Retail Sales Data Warehouse with Partitioning & Bucketing
 
-GitHub: https://github.com/Dhruvkumar4818/retail-sales-dwh
-Website on GitHub Pages (runs in your browser, no server): https://dhruvkumar4818.github.io/retail-sales-dwh/ (Streamlit + Pyodide via stlite, same app/ code and outputs/*.csv; first load takes 20-60 s)
-Live dashboard (Streamlit Community Cloud, CSV snapshot): https://retail-sales-dwh-ds4vo74jykhyarycmuuiou.streamlit.app (main file app/dashboard.py, Python 3.11, reads the committed outputs/*.csv)
-Tested on Hive 3.1.3 on Windows 11 (Hadoop 3.2.4 jars, JDK 8, Python 3.11), no Docker, HiveServer2 in local mode with its own config in hive_local/.
+## 1. Project Overview
 
-Architecture
-online_retail_II.csv ──► scripts/prepare_data.py ──► data/staging/*.psv  (+ derived reference data)
-                                                          │
-                 HiveServer2 (scripts/hive_local.py, local FS + local MapReduce, Derby metastore)
-                                                          │
-  01_staging.hql   EXTERNAL text tables  stg_sales · stg_products · stg_stores · stg_calendar
-  02_dimensions    ORC  dim_customer (8 buckets) · dim_product · dim_store · dim_date
-  03_fact          ORC  fact_sales  PARTITIONED BY (year, month) CLUSTERED BY (customer_id) INTO 8 BUCKETS
-                   TEXT fact_sales_flat (unoptimised baseline, same rows)
-  04_mart          VIEW mart_sales (fact + 4 dimensions)
-  05_dq            ORC  dq_report (nulls, negatives, duplicates, orphan keys, reconciliation)
-                                                          │
-   scripts/benchmark.py ──► outputs/benchmark.csv, outputs/explain/*.txt
-   scripts/run_queries.py (sql/analytics/q1..q6.sql) ──► outputs/*.csv
-                                                          │
-   app/dashboard.py (Streamlit + Plotly): live Hive ──(silent fallback)──► outputs/*.csv
-Star schema
-                 dim_date (date_key)
-                        │
- dim_customer ── fact_sales ── dim_product
- (customer_id)   │  grain: one cleaned     (product_id)
- 8 buckets       │  sales line
-                 │  partitions: year/month
-                 │  8 buckets on customer_id
-             dim_store (store_id → region)
-Table	Rows	Storage
-stg_sales	1,067,371	EXTERNAL text (= source rows)
-fact_sales	1,003,417	ORC, 25 partitions × 8 buckets = 200 files, 10.2 MB
-fact_sales_flat	1,003,417	TEXTFILE, 1 file, 70.5 MB
-dim_customer	5,943	ORC, 8 buckets (5,942 customers + guest 0)
-dim_product	5,131	ORC (4,731 merchandise, 10 categories)
-dim_store	43	ORC (43 country stores, 5 regions)
-dim_date	761	ORC (2009-12-01 → 2011-12-31)
-Column-level details, and which fields are derived, are in docs/data_dictionary.md.
+This project implements a retail sales data warehouse using Apache Hive 3.1.3 and the real-world UCI Online Retail II dataset.
 
-Data: real source, clearly labelled derived fields
-The source has invoice, stock code, description, quantity, date, price, customer ID and country, but no category, store, region or discount. These are derived deterministically (no random/synthetic values), and labelled as derived in the data dictionary and on the dashboard:
+The dataset contains 1,067,371 invoice lines from December 2009 to December 2011. After data cleaning, 1,003,417 sales records are loaded into an optimized data warehouse.
 
-category: keyword rules on the product description → 10 categories
-list_price / discount_pct: the product's most frequent price is its list price; a line sold below it gets discount_pct = 1 − price / list_price
-store / region: the shop is one web store, so each customer country is a "store" (43 stores) grouped into 5 regions
-Cleaning rules (counted in dq_report): cancellations (C… invoices), quantity ≤ 0, price ≤ 0, non-merchandise codes (postage, fees, adjustments) and exact duplicate lines are removed from the fact; lines without a Customer ID are kept under the guest customer 0.
+The project includes:
 
-dq_report after make load:
+- Data preprocessing and cleaning
+- External staging tables
+- ORC-based star schema
+- Partitioning and bucketing
+- Data quality validation
+- Query performance benchmarking
+- Six analytical HiveQL queries
+- Interactive Streamlit dashboard
 
-Check (staging, INFO: found and cleaned)	Rows		Check (warehouse, GATE: must be 0)	Result
-null customer_id (→ guest 0)	243,007		null keys / measures in fact	0 PASS
-negative quantity	22,950		quantity ≤ 0, price ≤ 0 in fact	0 PASS
-cancelled invoices	19,494		duplicate sales_id / dimension keys (5 checks)	0 PASS
-zero or negative price	6,225		orphan customer/product/store/date keys (4 checks)	0 PASS
-exact duplicate lines	34,335		fact_sales vs fact_sales_flat row difference	0 PASS
-non-merchandise lines	6,251		duplicate staging row_id	0 PASS
-Partitioning and bucketing: the reasoning
-Partition by (year, month): nearly every retail question is time-bound (this month, last quarter, YoY). Hive turns WHERE year = 2011 AND month = 11 into reading one directory out of 25, so the scan shrinks before any data is read. Month granularity gives 25 partitions of about 40k rows each: enough pruning without the small-file problem daily partitions would cause. year/month are low-cardinality and never updated, so they are good partition keys.
-Bucket by customer_id into 8 buckets (sorted): customer_id is the high-cardinality key used for customer aggregations, RFM and the customer join, so it cannot be a partition key. Hashing it into 8 files per partition puts all lines of a customer in the same bucket file. With dim_customer bucketed and sorted the same way, Hive can join bucket i to bucket i (sort-merge bucket join) instead of shuffling both tables, and TABLESAMPLE(BUCKET x OUT OF 8) can sample customers. 8 buckets × 25 partitions = 200 ORC files of about 5k rows each.
-ORC + ZLIB: columnar, compressed, with min/max indexes, so a query reads only the columns it needs; the flat TEXTFILE baseline has to parse every column of every line.
-Honest caveat: guest lines (customer 0, ~23 % of lines) all hash to one bucket, so that bucket is skewed. That is a real-data effect worth discussing; a production design would give guests surrogate IDs or salt the key.
-Benchmark: flat vs optimized
-make benchmark runs each query 3 times per variant (median reported) on the same 1,003,417 rows, in one HiveServer2 JVM with the local MapReduce runner. Rows scanned = table-scan row count in EXPLAIN after ANALYZE TABLE … COMPUTE STATISTICS (it reflects partition pruning). MB read = size of the files in the partitions/tables listed by EXPLAIN DEPENDENCY.
+## 2. Project Links
 
-Query	Flat (text)	Optimized (ORC + partitions + buckets)	Rows scanned flat → opt	MB read flat → opt
-Q1 Monthly revenue	4.19 s	5.90 s	1,003,417 → 1,003,417	70.5 → 10.2
-Q2 Single-month filter (2011-11)	2.67 s	1.71 s (1.56×)	1,003,417 → 81,727	70.5 → 0.8
-Q3 Customer aggregation	5.23 s	7.87 s	1,003,417 → 1,003,417	70.5 → 10.2
-Q4 Bucketed join (fact ⋈ dim_customer)	11.83 s (shuffle join)	34.10 s (sort-merge bucket join)	1,003,417 → 1,003,417	70.9 → 10.2
-How to read this (the honest version):
+**GitHub Repository:**  
+https://github.com/Dhruvkumar4818/retail-sales-dwh
 
-What the optimisation clearly wins: data read. ORC stores the fact in 86 % fewer bytes (10.2 vs 70.5 MB), and partition pruning makes the single-month query read 8 of 200 files, 92 % fewer rows and 99 % fewer bytes, which is also the one query that gets faster here. EXPLAIN shows the pruned scan (Num rows: 81727) and, for Q4, the Sorted Merge Bucket Map Join Operator, so the bucketed join plan is really used.
-Why full scans and the bucket join are slower on this laptop: the local MapReduce runner executes map tasks one at a time in one JVM (Hive's operators are not safe to run in parallel there; we tried mapreduce.local.map.tasks.maximum=4 and the job fails). 25 partitions × 8 buckets gives 200 ORC files of ~50 KB, and each costs a file open plus ORC footer read, so on 1M rows that fixed per-file cost outweighs the smaller reads. The SMB join reads its 200 bucket files through BucketizedHiveInputFormat, one task per file, so it pays this cost the most, and the guest bucket (customer 0, ~23 % of lines) is skewed.
-On a cluster those 200 files become 200 parallel tasks, and the 86 to 99 % I/O reduction is what dominates as data grows. The SMB join also avoids shuffling the fact table. A 1M-row dataset on one JVM is too small for partition + bucket overhead to pay off on full scans. That is the small-files trade-off, and it is the main talking point of the benchmark.
-Full SQL and EXPLAIN plans: outputs/benchmark.csv and outputs/explain/.
+**GitHub Pages Dashboard:**  
+https://dhruvkumar4818.github.io/retail-sales-dwh/
 
-Analytics queries (sql/analytics/, each a single SELECT on mart_sales)
-File	Question	Hive features
-q1_sales_trend.sql	Monthly revenue trend by region/category	GROUP BY, COUNT DISTINCT
-q2_top_products.sql	Top 20 products per year/region/category	RANK() OVER (PARTITION BY …)
-q3_store_region.sql	Store and region performance, share of region	SUM() OVER (PARTITION BY …)
-q4_rfm.sql	RFM customer segmentation	NTILE(5) OVER (ORDER BY …), CASE segments
-q5_discount_impact.sql	Do lower prices mean bigger baskets?	CASE bands, AVG
-q6_running_total.sql	Running total, MoM change, 3-month moving average	SUM … ROWS UNBOUNDED PRECEDING, LAG, moving AVG
-make queries exports them to outputs/*.csv; the dashboard runs the same files live.
+The dashboard runs directly in the browser using Streamlit, Pyodide and stlite. The first load takes approximately 20–60 seconds.
 
-Dashboard
-make dashboard → http://localhost:8501. Four pages: Sales Overview, Products and Stores, Customers, Optimization Benchmark; filters for year, region and category. It queries Hive live when HiveServer2 answers on localhost:10000 and otherwise falls back silently to outputs/*.csv (that is how it runs on Streamlit Cloud). CSVs are read with keep_default_na=False so labels like None stay text, axes with labels like 01-04 are forced categorical, and legends sit under the plots so they never overlap titles. The look is CSS only (dark gradient, blurred floating orbs, glass cards with a hover tilt, transparent Plotly template), with an Animations toggle and prefers-reduced-motion support.
+**Live Streamlit Dashboard:**  
+https://retail-sales-dwh-ds4vo74jykhyarycmuuiou.streamlit.app
 
-Setup (Windows, PowerShell, no Docker)
-Prerequisites: Hive 3.1.3, Hadoop 3.2.4 (with winutils.exe), JDK 8, Python 3.11, GNU make. Paths default to C:\hive\apache-hive-3.1.3-bin.tar\apache-hive-3.1.3-bin, C:\hadoopsetup\hadoop-3.2.4 and C:\Java\jdk1.8.0_501. Override them with HIVE_HOME, HADOOP_HOME and JAVA_HOME.
+The live dashboard uses Python 3.11 and the committed CSV files from the outputs directory.
 
-git clone https://github.com/Dhruvkumar4818/retail-sales-dwh.git; cd retail-sales-dwh
-Put online_retail_II.csv (or its zip) in data/raw/, then start Hive and build the warehouse (PowerShell 7: make up && make load; Windows PowerShell 5.1 has no &&, so use the single make call below, which does the same in any shell):
+## 3. Technologies Used
 
+| Technology | Purpose |
+|---|---|
+| Apache Hive 3.1.3 | Data warehouse implementation |
+| Hadoop 3.2.4 | Data processing |
+| HiveQL | Table creation and analytics |
+| Python 3.11 | Data preprocessing and automation |
+| ORC | Optimized data storage |
+| Streamlit | Interactive dashboard |
+| Plotly | Data visualization |
+| Derby | Hive metastore |
+| JDK 8 | Java runtime |
+| Windows 11 | Development environment |
+| GitHub | Version control and deployment |
+
+The project was tested on Windows 11 without Docker. HiveServer2 runs locally using a separate project configuration.
+
+## 4. System Architecture
+
+```text
+Online Retail II Dataset
+          |
+          v
+   Data Preprocessing
+   (prepare_data.py)
+          |
+          v
+   Staging Files (.psv)
+          |
+          v
+      HiveServer2
+          |
+          v
+   External Staging Tables
+          |
+          v
+   Dimension Tables
+          |
+          v
+   Partitioned and Bucketed
+        Fact Table
+          |
+          v
+     Data Mart View
+          |
+          v
+    Data Quality Checks
+          |
+          v
+    Analytics Queries
+          |
+          v
+    Streamlit Dashboard
+```
+
+The warehouse also includes a flat text-based fact table to compare query performance against the optimized ORC fact table.
+
+## 5. Dataset Description
+
+**Dataset Name:** Online Retail II
+
+**Source:** UCI Machine Learning Repository
+
+**Author:** Daqing Chen
+
+**License:** CC BY 4.0
+
+**Time Period:** December 2009 – December 2011
+
+**Total Source Records:** 1,067,371
+
+**Cleaned Sales Records:** 1,003,417
+
+### Original Dataset Columns
+
+- Invoice Number
+- Stock Code
+- Product Description
+- Quantity
+- Invoice Date
+- Unit Price
+- Customer ID
+- Country
+
+### Derived Columns
+
+The following fields are generated using deterministic rules because they are not directly available in the original dataset.
+
+| Field | Description |
+|---|---|
+| Category | Product categories generated using keyword rules |
+| List Price | Most frequently occurring price of a product |
+| Discount Percentage | Percentage difference between list price and selling price |
+| Store | Customer country treated as a virtual store |
+| Region | Countries grouped into geographical regions |
+
+No random or synthetic values are used.
+
+## 6. Data Preprocessing and Cleaning
+
+Before loading data into the warehouse, several cleaning operations are performed.
+
+### Cleaning Rules
+
+- Remove cancelled invoices.
+- Remove records with negative or zero quantities.
+- Remove records with negative or zero prices.
+- Remove exact duplicate records.
+- Remove non-merchandise transactions such as postage and fees.
+- Replace missing customer IDs with guest customer ID 0.
+- Generate product categories.
+- Generate geographical regions.
+- Calculate estimated discount percentages.
+
+### Data Quality Summary
+
+| Data Quality Issue | Records Found |
+|---|---:|
+| Missing Customer ID | 243,007 |
+| Negative Quantity | 22,950 |
+| Cancelled Invoices | 19,494 |
+| Zero or Negative Price | 6,225 |
+| Exact Duplicate Lines | 34,335 |
+| Non-Merchandise Lines | 6,251 |
+
+Some cleaning conditions overlap, so these counts should not be added together to calculate the total number of removed records.
+
+## 7. Star Schema Design
+
+The warehouse follows a star schema consisting of one fact table and four dimension tables.
+
+```text
+                  dim_date
+                     |
+                     |
+dim_customer ---- fact_sales ---- dim_product
+                     |
+                     |
+                  dim_store
+```
+
+### Fact Table
+
+The fact table stores individual cleaned sales transactions.
+
+**Table Name:** fact_sales
+
+**Grain:** One cleaned sales line.
+
+### Dimension Tables
+
+1. dim_customer
+2. dim_product
+3. dim_store
+4. dim_date
+
+### Warehouse Table Details
+
+| Table Name | Total Rows | Storage Format |
+|---|---:|---|
+| stg_sales | 1,067,371 | External Text |
+| fact_sales | 1,003,417 | ORC |
+| fact_sales_flat | 1,003,417 | Text |
+| dim_customer | 5,943 | ORC |
+| dim_product | 5,131 | ORC |
+| dim_store | 43 | ORC |
+| dim_date | 761 | ORC |
+
+### Additional Details
+
+- Total merchandise products: 4,731
+- Total product categories: 10
+- Total customer countries: 43
+- Total geographical regions: 5
+- Total partitions: 25
+- Buckets per partition: 8
+- Total fact table files: 200
+
+## 8. Partitioning Strategy
+
+Partitioning divides a large table into smaller directories based on specific column values.
+
+In this project, the fact table is partitioned using year and month.
+
+### HiveQL Syntax
+
+```sql
+PARTITIONED BY (
+    year INT,
+    month INT
+)
+```
+
+### Partition Structure
+
+```text
+fact_sales/
+    year=2009/
+        month=12/
+    year=2010/
+        month=01/
+        month=02/
+        ...
+    year=2011/
+        month=01/
+        month=02/
+        ...
+        month=12/
+```
+
+### Why Year and Month?
+
+Retail sales analytics frequently require time-based filtering, such as:
+
+- Monthly sales
+- Quarterly revenue
+- Yearly performance
+- Seasonal sales
+- Month-over-month growth
+
+Partitioning allows Hive to scan only the required partitions instead of reading the entire table.
+
+### Example Query
+
+```sql
+SELECT *
+FROM fact_sales
+WHERE year = 2011
+AND month = 11;
+```
+
+This query accesses only the November 2011 partition.
+
+### Benefits
+
+- Reduces unnecessary data scanning.
+- Improves time-based query performance.
+- Reduces disk I/O.
+- Simplifies data organization.
+
+## 9. Bucketing Strategy
+
+Bucketing divides table data into a fixed number of files using a hash function on a selected column.
+
+In this project, customer_id is used as the bucketing column.
+
+### HiveQL Syntax
+
+```sql
+CLUSTERED BY (customer_id)
+SORTED BY (customer_id)
+INTO 8 BUCKETS
+```
+
+### Why Customer ID?
+
+Customer ID is frequently used for:
+
+- Customer segmentation
+- Customer purchase analysis
+- RFM analysis
+- Customer-level aggregation
+- Fact and dimension table joins
+
+### Bucket Structure
+
+```text
+year=2011/month=11/
+    bucket_00000
+    bucket_00001
+    bucket_00002
+    bucket_00003
+    bucket_00004
+    bucket_00005
+    bucket_00006
+    bucket_00007
+```
+
+### Benefits
+
+- Supports efficient customer-based joins.
+- Enables bucket sampling.
+- Can reduce data shuffling.
+- Supports sort-merge bucket joins when both tables are appropriately bucketed and sorted.
+
+### Partitioning vs Bucketing
+
+| Feature | Partitioning | Bucketing |
+|---|---|---|
+| Project Column | Year and Month | Customer ID |
+| Method | Directory-based | Hash-based |
+| Number of Groups | 25 | 8 per partition |
+| Main Purpose | Data pruning | Join optimization |
+| Best Use | Time-based filtering | Customer-based analysis |
+
+## 10. ORC File Format
+
+ORC stands for Optimized Row Columnar.
+
+The optimized warehouse stores data in ORC format with ZLIB compression.
+
+### Advantages of ORC
+
+- Columnar storage
+- Better compression
+- Reduced storage requirements
+- Faster selective column reading
+- Built-in indexes and statistics
+- Reduced disk I/O
+
+### Storage Comparison
+
+| Table | Storage Size |
+|---|---:|
+| Flat Text Fact Table | 70.5 MB |
+| Optimized ORC Fact Table | 10.2 MB |
+
+The optimized fact table requires approximately 86% less storage than the flat text version.
+
+## 11. Data Quality Validation
+
+A dedicated data quality report is created to validate the warehouse.
+
+The report contains two types of checks.
+
+### INFO Checks
+
+These checks report issues found in the original dataset.
+
+Examples:
+
+- Missing customer IDs
+- Negative quantities
+- Cancelled invoices
+- Duplicate records
+- Invalid prices
+
+### GATE Checks
+
+These checks verify that the cleaned warehouse contains no invalid records.
+
+| Validation Check | Result |
+|---|---|
+| Null Keys and Measures | PASS |
+| Invalid Quantity | PASS |
+| Invalid Price | PASS |
+| Duplicate Sales IDs | PASS |
+| Duplicate Dimension Keys | PASS |
+| Orphan Customer Keys | PASS |
+| Orphan Product Keys | PASS |
+| Orphan Store Keys | PASS |
+| Orphan Date Keys | PASS |
+| Fact Table Reconciliation | PASS |
+| Duplicate Staging Row IDs | PASS |
+
+All warehouse gate checks must return zero invalid records.
+
+### Validation Query
+
+```sql
+SELECT *
+FROM retail_dw.dq_report;
+```
+
+## 12. Query Performance Benchmarking
+
+The benchmark compares two versions of the same sales data.
+
+### Baseline Table
+
+- Text file format
+- No partitioning
+- No bucketing
+- 1,003,417 records
+- 70.5 MB storage
+
+### Optimized Table
+
+- ORC file format
+- Partitioned by year and month
+- Bucketed by customer ID
+- 1,003,417 records
+- 10.2 MB storage
+
+Each benchmark query is executed three times, and the median execution time is reported.
+
+### Benchmark Results
+
+| Query | Flat Table | Optimized Table |
+|---|---:|---:|
+| Monthly Revenue | 4.19 s | 5.90 s |
+| Single-Month Filter | 2.67 s | 1.71 s |
+| Customer Aggregation | 5.23 s | 7.87 s |
+| Customer Bucket Join | 11.83 s | 34.10 s |
+
+### Data Scan Comparison
+
+| Query | Flat Rows | Optimized Rows |
+|---|---:|---:|
+| Monthly Revenue | 1,003,417 | 1,003,417 |
+| Single-Month Filter | 1,003,417 | 81,727 |
+| Customer Aggregation | 1,003,417 | 1,003,417 |
+| Customer Bucket Join | 1,003,417 | 1,003,417 |
+
+### Data Read Comparison
+
+| Query | Flat Table | Optimized Table |
+|---|---:|---:|
+| Monthly Revenue | 70.5 MB | 10.2 MB |
+| Single-Month Filter | 70.5 MB | 0.8 MB |
+| Customer Aggregation | 70.5 MB | 10.2 MB |
+| Customer Bucket Join | 70.9 MB | 10.2 MB |
+
+### Benchmark Findings
+
+- ORC reduces fact table storage by approximately 86%.
+- Partitioning reduces scanned rows by approximately 92% for the tested monthly filter.
+- The monthly filter reads approximately 99% fewer bytes.
+- The monthly filter executes approximately 1.56 times faster.
+- Full-table scans and the bucketed join are slower in the tested local environment.
+
+### Why Are Some Optimized Queries Slower?
+
+The project runs Hive using a local MapReduce environment on a single JVM.
+
+The optimized table contains 200 small ORC files. Opening and processing these files introduces overhead that can outweigh the benefits of reduced data size.
+
+Additionally, guest customers share customer ID 0, which creates bucket skew.
+
+On a distributed cluster, parallel processing may improve performance, but further benchmarking is required to confirm this.
+
+## 13. Analytical Queries
+
+The project includes six analytical HiveQL queries.
+
+### Q1: Monthly Sales Trend
+
+**Purpose:** Analyze monthly revenue by region and product category.
+
+**HiveQL Concepts:**
+
+- GROUP BY
+- SUM
+- COUNT DISTINCT
+
+### Q2: Top 20 Products
+
+**Purpose:** Identify the top-selling products by year, region and category.
+
+**HiveQL Concepts:**
+
+- RANK()
+- PARTITION BY
+- ORDER BY
+
+### Q3: Store and Region Performance
+
+**Purpose:** Calculate store revenue and its contribution to regional sales.
+
+**HiveQL Concepts:**
+
+- SUM()
+- Window Functions
+- Regional Revenue Share
+
+### Q4: RFM Customer Segmentation
+
+**Purpose:** Segment customers according to their purchasing behaviour.
+
+RFM stands for:
+
+- Recency: How recently a customer purchased.
+- Frequency: How often a customer purchased.
+- Monetary: How much money a customer spent.
+
+**HiveQL Concepts:**
+
+- NTILE()
+- CASE
+- ORDER BY
+
+### Q5: Discount Impact Analysis
+
+**Purpose:** Analyze whether lower selling prices are associated with larger baskets.
+
+**HiveQL Concepts:**
+
+- CASE
+- AVG()
+- Discount Bands
+
+### Q6: Running Total and Growth Analysis
+
+**Purpose:** Calculate cumulative revenue, monthly growth and three-month moving averages.
+
+**HiveQL Concepts:**
+
+- SUM() OVER()
+- LAG()
+- AVG() OVER()
+- Window Frames
+
+## 14. Interactive Dashboard
+
+The dashboard is developed using Streamlit and Plotly.
+
+It contains four main pages.
+
+### 1. Sales Overview
+
+- Revenue trends
+- Monthly sales
+- Running totals
+- Growth analysis
+
+### 2. Products and Stores
+
+- Top-selling products
+- Category performance
+- Store performance
+- Regional sales contribution
+
+### 3. Customers
+
+- Customer segmentation
+- RFM analysis
+- Customer purchasing behaviour
+
+### 4. Optimization Benchmark
+
+- Query execution time
+- Data scanned
+- Storage comparison
+- Partitioning and bucketing performance
+
+### Dashboard Features
+
+- Interactive filters
+- Year selection
+- Region selection
+- Category selection
+- Interactive Plotly charts
+- Dark-themed interface
+- Animation controls
+- Live Hive connectivity
+- Automatic CSV fallback
+
+When HiveServer2 is available, the dashboard queries Hive directly. Otherwise, it uses the committed CSV snapshot.
+
+## 15. Project Folder Structure
+
+```text
+retail-sales-dwh/
+│
+├── app/
+│   ├── dashboard.py
+│   ├── data.py
+│   └── theme.py
+│
+├── data/
+│   ├── raw/
+│   └── staging/
+│
+├── hive/
+│   ├── 01_staging.hql
+│   ├── 02_dimensions.hql
+│   ├── 03_fact.hql
+│   ├── 04_mart.hql
+│   └── 05_dq.hql
+│
+├── sql/
+│   └── analytics/
+│       ├── q1_sales_trend.sql
+│       ├── q2_top_products.sql
+│       ├── q3_store_region.sql
+│       ├── q4_rfm.sql
+│       ├── q5_discount_impact.sql
+│       └── q6_running_total.sql
+│
+├── scripts/
+│   ├── prepare_data.py
+│   ├── hive_local.py
+│   ├── run_hql.py
+│   ├── benchmark.py
+│   └── run_queries.py
+│
+├── outputs/
+│   ├── benchmark.csv
+│   └── explain/
+│
+├── hive_local/
+│   └── conf/
+│
+├── tests/
+│
+├── docs/
+│   └── data_dictionary.md
+│
+├── requirements.txt
+├── requirements-dev.txt
+├── Makefile
+└── README.md
+```
+
+## 16. Project Execution
+
+### Step 1: Clone the Repository
+
+```bash
+git clone https://github.com/Dhruvkumar4818/retail-sales-dwh.git
+```
+
+```bash
+cd retail-sales-dwh
+```
+
+### Step 2: Add the Dataset
+
+Place the Online Retail II dataset inside:
+
+```text
+data/raw/
+```
+
+### Step 3: Start Hive and Build the Warehouse
+
+```bash
 make up load
+```
+
+### Step 4: Run Benchmarking and Analytics
+
+```bash
 make benchmark queries test
+```
+
+### Step 5: Start the Dashboard
+
+```bash
 make dashboard
-make up creates .venv (Python 3.11) on first run and starts HiveServer2 with the config in hive_local/conf (embedded Derby metastore, local filesystem, local MapReduce, hive.auto.convert.join=false because map-join child JVMs fail on Windows). It never touches an existing HDFS/YARN/Derby. make down stops it.
+```
 
-make test checks: staging rows = source rows, fact_sales = fact_sales_flat, 25 partitions exist, 8 bucket files per partition, no orphan keys, all DQ gates pass, every export has rows, and the dashboard starts and renders all 4 pages in CSV fallback (Streamlit AppTest, with Hive pointed at a closed port). It prints a summary table.
+### Step 6: Stop Hive
 
-Viva demo script (about 10 minutes)
-make up: show the separate hive_local/conf/hive-site.xml (local FS, Derby, map-join off).
-make load: staging external tables → star schema; open hive/03_fact.hql and point at PARTITIONED BY / CLUSTERED BY … INTO 8 BUCKETS.
-In beeline (.venv\Scripts\python.exe scripts\hive_local.py beeline): SHOW PARTITIONS retail_dw.fact_sales; and DESCRIBE FORMATTED retail_dw.fact_sales; (Num Buckets: 8), then open hive_local/warehouse/retail_dw.db/fact_sales/year=2011/month=11 to show the 8 bucket files.
-SELECT * FROM retail_dw.dq_report;: INFO rows (raw problems found) vs GATE rows (all 0).
-Dashboard → Optimization Benchmark: runtime and rows scanned, then open the EXPLAIN for Q2 (partition pruning) and Q4 (Sorted Merge Bucket Map Join Operator).
-Dashboard → Customers (RFM with NTILE) and Sales Overview (running total window).
-make test: the summary table.
-Changes from the original brief, and why
-Brief	What was built	Why
-Synthetic data: 500k transactions, 5,000 customers, 500 products, 20 stores in 5 regions	Real UCI Online Retail II: 1,067,371 source lines → 1,003,417 fact rows, 5,942 customers, 4,731 merchandise products, 43 country stores in 5 regions, 25 months	You chose the uploaded dataset. No random data is used anywhere
-Category, store, region, discount fields	Derived deterministically (keyword categories, list price = modal price, discount = % below list, store = country) and labelled as derived	The source has no such columns
-make up && make load from PowerShell	make up load (also make up; if ($?) { make load }); && works in PowerShell 7	Windows PowerShell 5.1, the one installed, does not support &&
-fact_sales CLUSTERED BY customer_id INTO 8 BUCKETS	Same, plus SORTED BY (customer_id); dim_customer bucketed/sorted the same way	Needed for the sort-merge bucket join in benchmark Q4
-Rows scanned per query	From EXPLAIN table-scan statistics after ANALYZE, plus an extra MB read metric	HiveServer2 in local mode does not return MapReduce counters to the client
-DQ checks pass	Staging issues are reported as INFO (they are real and get cleaned); the 14 warehouse GATE checks must be 0 and are tested	A real dataset has nulls, returns and duplicates in staging by nature
-Optimized should be faster	Reported as measured: faster only for the partition-pruned query on this one-JVM setup; the I/O reductions are shown separately	See "How to read this" above: honest numbers rather than tuned ones
-—	requirements-dev.txt (PyHive etc.) next to the minimal requirements.txt	Streamlit Cloud only needs streamlit/pandas/plotly
-—	Q2 keeps the top 20 products per year × region × category	Keeps the export small; the dashboard's combined top 10 is drawn from these lists
-—	Live dashboard queries take ~1 to 1.5 min each on first load (cached for 1 h); a "CSV snapshot" switch is in the sidebar	Each mart query runs 4 shuffle joins on local MapReduce
-Repository layout
-hive/              01–05 HiveQL build scripts
-sql/analytics/     q1–q6 analytics SELECTs (shared by exports and dashboard)
-scripts/           hive_local.py, prepare_data.py, run_hql.py, benchmark.py, run_queries.py
-app/               dashboard.py, data.py (Hive → CSV fallback), theme.py (CSS + Plotly template)
-tests/             pytest suite + run_tests.py summary
-outputs/           committed CSV snapshot used by the dashboard
-hive_local/conf/   project-local Hive/Hadoop config templates
-docs/              data_dictionary.md
-Data: Daqing Chen, Online Retail II, UCI Machine Learning Repository, CC BY 4.0.
+```bash
+make down
+```
+
+## 17. Important Hive Commands
+
+### Show Databases
+
+```sql
+SHOW DATABASES;
+```
+
+### Use the Warehouse Database
+
+```sql
+USE retail_dw;
+```
+
+### Show Tables
+
+```sql
+SHOW TABLES;
+```
+
+### Display Fact Table Records
+
+```sql
+SELECT * FROM fact_sales LIMIT 10;
+```
+
+### Show Partitions
+
+```sql
+SHOW PARTITIONS fact_sales;
+```
+
+### Check Table Structure and Buckets
+
+```sql
+DESCRIBE FORMATTED fact_sales;
+```
+
+### Count Sales Records
+
+```sql
+SELECT COUNT(*) FROM fact_sales;
+```
+
+### Check Data Quality
+
+```sql
+SELECT * FROM dq_report;
+```
+
+### Calculate Monthly Revenue
+
+```sql
+SELECT
+    year,
+    month,
+    SUM(quantity * price) AS revenue
+FROM fact_sales
+GROUP BY year, month
+ORDER BY year, month;
+```
+
+## 18. Testing and Validation
+
+The project includes automated tests to verify:
+
+- Source and staging row counts.
+- Fact table and baseline row counts.
+- Existence of 25 partitions.
+- Existence of eight bucket files per partition.
+- Absence of orphan dimension keys.
+- Successful data quality checks.
+- Successful analytics exports.
+- Successful rendering of all four dashboard pages.
+
+Run all tests using:
+
+```bash
+make test
+```
+
+## 19. Challenges and Limitations
+
+- The original dataset does not contain categories, stores, regions or discounts.
+- These fields are derived using deterministic rules.
+- Missing customer IDs are assigned guest ID 0.
+- Guest customers create uneven bucket distribution.
+- Local MapReduce processing introduces file-handling overhead.
+- Bucketed joins are slower than the baseline in the tested local environment.
+- The dashboard uses cached CSV results when Hive is unavailable.
+
+## 20. Future Improvements
+
+- Deploy the warehouse on a distributed Hadoop cluster.
+- Increase the dataset size.
+- Improve bucket distribution.
+- Optimize the number of partitions and buckets.
+- Integrate Apache Spark.
+- Add real-time data ingestion.
+- Introduce additional predictive analytics.
+- Improve dashboard performance.
+
+## 21. Conclusion
+
+The project successfully implements a retail sales data warehouse using Apache Hive, ORC storage, partitioning, bucketing and a star schema.
+
+It processes more than one million real-world retail transaction records and provides analytical insights through six HiveQL queries and an interactive Streamlit dashboard.
+
+The benchmark demonstrates significant storage and data-scan reductions. It also highlights the limitations of partitioning and bucketing in a local, single-JVM environment.
+
+The project demonstrates practical knowledge of data warehousing, ETL, HiveQL, data quality, query optimization and business intelligence.
