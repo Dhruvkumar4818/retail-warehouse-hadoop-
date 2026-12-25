@@ -1,0 +1,18 @@
+.venv/
+__pycache__/
+*.pyc
+.streamlit/secrets.toml
+.claude/
+# large source data (94 MB) and regenerated lookups - see README "Data"
+data/raw/*.csv
+data/staging/
+# project-local Hive runtime state
+hive_local/metastore_db/
+hive_local/warehouse/
+hive_local/scratch/
+hive_local/scratch_local/
+hive_local/resources/
+hive_local/logs/
+hive_local/hiveserver2.pid
+hive_local/conf/hive-site.xml
+derby.log
